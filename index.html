@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="フォトフレーム">
+<title>フォトフレーム</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; -webkit-user-select: none; user-select: none; }
+  #stage { position: fixed; inset: 0; }
+  .layer { position: absolute; inset: 0; opacity: 0; transition: opacity 1.6s ease; }
+  .layer.show { opacity: 1; }
+  .layer .bg { position: absolute; inset: -40px; width: calc(100% + 80px); height: calc(100% + 80px);
+               object-fit: cover; filter: blur(30px) brightness(.55); }
+  .layer .fg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  #clock { position: fixed; right: max(28px, env(safe-area-inset-right)); bottom: 22px; color: #fff;
+           font: 300 44px/1.1 -apple-system, "Hiragino Sans", sans-serif; text-align: right;
+           text-shadow: 0 1px 8px rgba(0,0,0,.7); pointer-events: none; }
+  #clock small { display: block; font-size: 22px; font-weight: 400; }
+  #msg { position: fixed; left: 0; right: 0; top: 40%; color: #ddd; text-align: center;
+         font: 400 24px/1.6 -apple-system, "Hiragino Sans", sans-serif; padding: 0 40px; pointer-events: none; }
+  #status { position: fixed; left: 16px; bottom: 12px; width: 10px; height: 10px; border-radius: 50%;
+            background: #e5534b; display: none; }
+  body.sleep #stage, body.sleep #clock, body.sleep #status { display: none; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="clock"></div>
+<div id="msg">読み込み中…</div>
+<div id="status" title="通信エラー"></div>
+
+<script>
+(() => {
+  // ---- 設定（URLの ? 以降で指定）----
+  const P = new URLSearchParams(location.search);
+  const API      = P.get('api');                      // Apps Script のウェブアプリURL
+  const KEY      = P.get('key');                      // Code.gs の ACCESS_KEY
+  const ON       = P.get('on')  || '07:00';           // 表示開始
+  const OFF      = P.get('off') || '22:00';           // 表示終了（黒画面）
+  const INTERVAL = Math.max(5, Number(P.get('interval')) || 30) * 1000; // 1枚の表示秒数
+  const SHOW_CLOCK = P.get('clock') !== '0';
+  const LIST_REFRESH = 10 * 60 * 1000;                // 新しい写真のチェック間隔
+  const CACHE_MAX = 150;                              // 端末内に保持する枚数
+
+  const $ = id => document.getElementById(id);
+  const stage = $('stage'), msgEl = $('msg'), statusEl = $('status'), clockEl = $('clock');
+  const msg = t => { msgEl.textContent = t || ''; msgEl.style.display = t ? 'block' : 'none'; };
+
+  if (!API || !KEY) {
+    msg('設定が必要です。URLに ?api=…&key=… を付けて開いてください。');
+    return;
+  }
+
+  // ---- 時間帯 ----
+  const toMin = s => { const [h, m] = s.split(':').map(Number); return h * 60 + (m || 0); };
+  const isAwake = () => {
+    const d = new Date(), n = d.getHours() * 60 + d.getMinutes(), a = toMin(ON), b = toMin(OFF);
+    return a < b ? (n >= a && n < b) : (n >= a || n < b);
+  };
+
+  // ---- 時計 ----
+  const WD = ['日', '月', '火', '水', '木', '金', '土'];
+  function drawClock() {
+    if (!SHOW_CLOCK) return;
+    const d = new Date();
+    clockEl.innerHTML = `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}` +
+      `<small>${d.getMonth() + 1}月${d.getDate()}日（${WD[d.getDay()]}）</small>`;
+  }
+  drawClock(); setInterval(drawClock, 10 * 1000);
+
+  // ---- API ----
+  async function api(params) {
+    const u = new URL(API);
+    u.searchParams.set('key', KEY);
+    for (const k in params) u.searchParams.set(k, params[k]);
+    const r = await fetch(u.toString(), { cache: 'no-store', redirect: 'follow' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    return j;
+  }
+
+  // ---- 写真リストと順番 ----
+  let ids = [], queue = [], known = null, lastList = 0;
+  const cache = new Map(); // id -> objectURL（挿入順 = LRU）
+
+  const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
+  async function refreshList() {
+    const { files } = await api({ mode: 'list' });
+    const newIds = files.map(f => f.id);
+    const set = new Set(newIds);
+    const added = known ? newIds.filter(id => !known.has(id)) : [];
+    ids = newIds; known = set; lastList = Date.now();
+    queue = added.concat(queue.filter(id => set.has(id) && !added.includes(id))); // 追加された写真を優先表示
+    for (const id of [...cache.keys()]) if (!set.has(id)) { URL.revokeObjectURL(cache.get(id)); cache.delete(id); }
+  }
+
+  function nextId() {
+    if (!queue.length) queue = shuffle(ids.slice());
+    return queue.shift();
+  }
+
+  async function getImage(id) {
+    if (cache.has(id)) { const u = cache.get(id); cache.delete(id); cache.set(id, u); return u; }
+    const { mime, data } = await api({ mode: 'image', id });
+    const bin = atob(data), buf = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([buf], { type: mime }));
+    cache.set(id, url);
+    while (cache.size > CACHE_MAX) { const [k, u] = cache.entries().next().value; URL.revokeObjectURL(u); cache.delete(k); }
+    return url;
+  }
+
+  // ---- 表示 ----
+  async function show(url) {
+    const layer = document.createElement('div');
+    layer.className = 'layer';
+    const bg = new Image(), fg = new Image();
+    bg.className = 'bg'; fg.className = 'fg';
+    bg.src = fg.src = url;
+    await fg.decode().catch(() => {});
+    layer.append(bg, fg);
+    stage.append(layer);
+    requestAnimationFrame(() => requestAnimationFrame(() => layer.classList.add('show')));
+    const old = [...stage.children].slice(0, -1);
+    setTimeout(() => old.forEach(n => n.remove()), 2000);
+  }
+
+  // ---- メインループ ----
+  let timer = null, sleeping = false, shownAny = false;
+
+  let busy = false;
+  async function tick() {
+    if (busy) return;
+    busy = true;
+    try { await step(); } finally { busy = false; }
+  }
+
+  async function step() {
+    clearTimeout(timer);
+    if (!isAwake()) {
+      if (!sleeping) { sleeping = true; document.body.classList.add('sleep'); msg(''); }
+      timer = setTimeout(tick, 30 * 1000);
+      return;
+    }
+    if (sleeping) { location.reload(); return; } // 朝はページを読み直して最新状態から開始
+
+    try {
+      if (!ids.length || Date.now() - lastList > LIST_REFRESH) await refreshList();
+      if (!ids.length) { msg('写真がまだありません。ドライブのフォルダに写真を入れてください。'); }
+      else {
+        await show(await getImage(nextId()));
+        shownAny = true; msg('');
+      }
+      statusEl.style.display = 'none';
+    } catch (e) {
+      console.warn(e);
+      statusEl.style.display = 'block';
+      if (cache.size) {            // 通信できない間は手元にある写真で続ける
+        const keys = [...cache.keys()];
+        await show(cache.get(keys[Math.floor(Math.random() * keys.length)]));
+      } else if (!shownAny) {
+        msg('写真を読み込めません。WiFiを確認してください。自動で再試行します。');
+      }
+      timer = setTimeout(tick, Math.min(INTERVAL, 60 * 1000));
+      return;
+    }
+    timer = setTimeout(tick, INTERVAL);
+  }
+
+  // 画面タップで次の写真へ
+  document.addEventListener('click', () => { if (!sleeping) tick(); });
+  // バックグラウンドから戻ったとき
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+
+  tick();
+})();
+</script>
+</body>
+</html>
