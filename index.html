@@ -9,27 +9,35 @@
 <meta name="apple-mobile-web-app-title" content="フォトフレーム">
 <title>フォトフレーム</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; -webkit-user-select: none; user-select: none; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden;
+               -webkit-user-select: none; user-select: none; touch-action: none; -webkit-touch-callout: none; }
   #stage { position: fixed; inset: 0; }
   .layer { position: absolute; inset: 0; opacity: 0; transition: opacity 1.6s ease; }
+  .layer.fast { transition-duration: .45s; }
   .layer.show { opacity: 1; }
   .layer .bg { position: absolute; inset: -40px; width: calc(100% + 80px); height: calc(100% + 80px);
                object-fit: cover; filter: blur(30px) brightness(.55); }
   .layer .fg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-  #clock { position: fixed; right: max(28px, env(safe-area-inset-right)); bottom: 22px; color: #fff;
-           font: 300 44px/1.1 -apple-system, "Hiragino Sans", sans-serif; text-align: right;
-           text-shadow: 0 1px 8px rgba(0,0,0,.7); pointer-events: none; }
+  .txt { position: fixed; bottom: 22px; color: #fff; pointer-events: none;
+         font-family: -apple-system, "Hiragino Sans", sans-serif; text-shadow: 0 1px 8px rgba(0,0,0,.8); }
+  #clock { right: max(28px, env(safe-area-inset-right)); text-align: right; font-size: 44px; font-weight: 300; line-height: 1.1; }
   #clock small { display: block; font-size: 22px; font-weight: 400; }
+  #info { left: max(28px, env(safe-area-inset-left)); font-size: 22px; line-height: 1.45; max-width: 60%; }
+  #info .place { font-size: 19px; opacity: .9; }
+  #info .place:not(:empty)::before { content: "📍 "; }
+  #info .new { display: inline-block; margin-bottom: 6px; padding: 2px 12px; border-radius: 999px;
+               background: #e5534b; color: #fff; font-size: 18px; font-weight: 700; letter-spacing: .08em; text-shadow: none; }
   #msg { position: fixed; left: 0; right: 0; top: 40%; color: #ddd; text-align: center;
          font: 400 24px/1.6 -apple-system, "Hiragino Sans", sans-serif; padding: 0 40px; pointer-events: none; }
-  #status { position: fixed; left: 16px; bottom: 12px; width: 10px; height: 10px; border-radius: 50%;
+  #status { position: fixed; left: 14px; top: 14px; width: 10px; height: 10px; border-radius: 50%;
             background: #e5534b; display: none; }
-  body.sleep #stage, body.sleep #clock, body.sleep #status { display: none; }
+  body.sleep #stage, body.sleep .txt, body.sleep #status { display: none; }
 </style>
 </head>
 <body>
 <div id="stage"></div>
-<div id="clock"></div>
+<div id="info" class="txt"></div>
+<div id="clock" class="txt"></div>
 <div id="msg">読み込み中…</div>
 <div id="status" title="通信エラー"></div>
 
@@ -39,16 +47,42 @@
   const P = new URLSearchParams(location.search);
   const API      = P.get('api');                      // Apps Script のウェブアプリURL
   const KEY      = P.get('key');                      // Code.gs の ACCESS_KEY
-  const ON       = P.get('on')  || '07:00';           // 表示開始
-  const OFF      = P.get('off') || '22:00';           // 表示終了（黒画面）
-  const INTERVAL = Math.max(5, Number(P.get('interval')) || 30) * 1000; // 1枚の表示秒数
-  const SHOW_CLOCK = P.get('clock') !== '0';
-  const LIST_REFRESH = 10 * 60 * 1000;                // 新しい写真のチェック間隔
+  const LIST_REFRESH = 10 * 60 * 1000;                // 新しい写真と設定のチェック間隔
+  const PING_INTERVAL = 30 * 60 * 1000;               // 夜間も見守り用に連絡する間隔
   const CACHE_MAX = 150;                              // 端末内に保持する枚数
 
+  // 表示の設定。優先順位：ドライブの「設定」ドキュメント ＞ URL ＞ 初期値
+  const cfg = {
+    on: '07:00',        // 表示開始
+    off: '22:00',       // 表示終了（黒画面）
+    interval: 30,       // 1枚の表示秒数
+    order: 'date',      // date=撮影が古い順 / new=新しい順 / random=ランダム
+    clock: '1',         // 時計 1=表示 0=非表示
+    info: '1',          // 撮影日時と場所 1=表示 0=非表示
+    newdays: 3,         // 追加から何日間NEWマークを付けるか（0で付けない）
+  };
+  const CFG_SAVE = 'photoframe-config';
+  let orderChanged = false;
+  function applyConfig(c) {
+    if (!c) return;
+    const time = v => /^\d{1,2}:\d{2}$/.test(v);
+    if (time(c.on)) cfg.on = c.on;
+    if (time(c.off)) cfg.off = c.off;
+    if (Number(c.interval) >= 5) cfg.interval = Number(c.interval);
+    if (['date', 'new', 'random'].includes(c.order) && c.order !== cfg.order) { cfg.order = c.order; orderChanged = true; }
+    if (c.clock === '0' || c.clock === '1') cfg.clock = c.clock;
+    if (c.info === '0' || c.info === '1') cfg.info = c.info;
+    if (c.newdays !== undefined && Number(c.newdays) >= 0) cfg.newdays = Number(c.newdays);
+    clockEl.style.display = cfg.clock === '1' ? '' : 'none';
+  }
+
   const $ = id => document.getElementById(id);
-  const stage = $('stage'), msgEl = $('msg'), statusEl = $('status'), clockEl = $('clock');
+  const stage = $('stage'), msgEl = $('msg'), statusEl = $('status'), clockEl = $('clock'), infoEl = $('info');
   const msg = t => { msgEl.textContent = t || ''; msgEl.style.display = t ? 'block' : 'none'; };
+
+  applyConfig(Object.fromEntries(P));                                   // URLの指定
+  try { applyConfig(JSON.parse(localStorage.getItem(CFG_SAVE))); } catch (e) {} // 前回ドライブから読んだ設定
+  orderChanged = false;
 
   if (!API || !KEY) {
     msg('設定が必要です。URLに ?api=…&key=… を付けて開いてください。');
@@ -58,19 +92,36 @@
   // ---- 時間帯 ----
   const toMin = s => { const [h, m] = s.split(':').map(Number); return h * 60 + (m || 0); };
   const isAwake = () => {
-    const d = new Date(), n = d.getHours() * 60 + d.getMinutes(), a = toMin(ON), b = toMin(OFF);
+    const d = new Date(), n = d.getHours() * 60 + d.getMinutes(), a = toMin(cfg.on), b = toMin(cfg.off);
     return a < b ? (n >= a && n < b) : (n >= a || n < b);
   };
 
-  // ---- 時計 ----
+  // ---- 日付 ----
   const WD = ['日', '月', '火', '水', '木', '金', '土'];
+  const pad = n => String(n).padStart(2, '0');
+  // EXIF形式 "2024:05:03 14:22:10" → Date
+  function exifDate(s) {
+    const m = /^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2})/.exec(s || '');
+    if (!m || m[1] === '0000') return null;
+    return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+  }
   function drawClock() {
-    if (!SHOW_CLOCK) return;
     const d = new Date();
-    clockEl.innerHTML = `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}` +
+    clockEl.innerHTML = `${d.getHours()}:${pad(d.getMinutes())}` +
       `<small>${d.getMonth() + 1}月${d.getDate()}日（${WD[d.getDay()]}）</small>`;
   }
   drawClock(); setInterval(drawClock, 10 * 1000);
+
+  function drawInfo(item) {
+    const added = ctime.get(item.id) || 0;
+    const isNew = cfg.newdays > 0 && Date.now() - added < cfg.newdays * 86400 * 1000;
+    const d = cfg.info === '1' ? exifDate(item.time) : null;
+    const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    infoEl.innerHTML =
+      (isNew ? '<div><span class="new">NEW</span></div>' : '') +
+      (d ? `<div>${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日（${WD[d.getDay()]}） ${d.getHours()}:${pad(d.getMinutes())}</div>` : '') +
+      `<div class="place">${cfg.info === '1' ? esc(item.place || '') : ''}</div>`;
+  }
 
   // ---- API ----
   async function api(params) {
@@ -81,80 +132,115 @@
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const j = await r.json();
     if (j.error) throw new Error(j.error);
+    lastPing = Date.now();
+    if (j.config) {
+      applyConfig(j.config);
+      localStorage.setItem(CFG_SAVE, JSON.stringify(j.config));
+    }
     return j;
   }
 
-  // ---- 写真リストと順番 ----
-  let ids = [], queue = [], known = null, lastList = 0;
-  const cache = new Map(); // id -> objectURL（挿入順 = LRU）
+  // ---- 写真の並び ----
+  let seq = [];          // 表示順に並んだID
+  let pos = -1;          // seq の中で今表示している位置
+  let pending = [];      // 新しく追加された写真（先に割り込み表示する）
+  let onPending = false; // 今表示しているのが割り込みの写真か
+  let known = null, lastList = 0, lastPing = 0;
+  const ctime = new Map(); // id -> ドライブに追加された時刻（NEWマーク用）
+  const cache = new Map(); // id -> { url, time, place }（挿入順 = 古いものから捨てる）
+  const SAVE_KEY = 'photoframe-current';
 
   const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 
   async function refreshList() {
     const { files } = await api({ mode: 'list' });
-    const newIds = files.map(f => f.id);
-    const set = new Set(newIds);
-    const added = known ? newIds.filter(id => !known.has(id)) : [];
-    ids = newIds; known = set; lastList = Date.now();
-    queue = added.concat(queue.filter(id => set.has(id) && !added.includes(id))); // 追加された写真を優先表示
-    for (const id of [...cache.keys()]) if (!set.has(id)) { URL.revokeObjectURL(cache.get(id)); cache.delete(id); }
+    const ORDER = cfg.order;
+    files.forEach(f => ctime.set(f.id, Date.parse(f.c) || 0));
+    const key = f => { const d = exifDate(f.d); return d ? d.getTime() : (Date.parse(f.c) || 0); };
+    let ids;
+    if (ORDER === 'random') ids = shuffle(files.map(f => f.id));
+    else {
+      const sorted = files.slice().sort((a, b) => key(a) - key(b));
+      if (ORDER === 'new') sorted.reverse();
+      ids = sorted.map(f => f.id);
+    }
+    const set = new Set(ids);
+    const added = known ? ids.filter(id => !known.has(id)) : [];
+    const current = seq[pos] || localStorage.getItem(SAVE_KEY);
+    // ランダム表示は、一覧更新のたびに順番が変わらないよう今の順番を保つ
+    seq = (ORDER === 'random' && seq.length && !orderChanged)
+      ? seq.filter(id => set.has(id)).concat(ids.filter(id => !seq.includes(id)))
+      : ids;
+    pos = current ? seq.indexOf(current) : -1;
+    pending = added.concat(pending.filter(id => set.has(id) && !added.includes(id)));
+    known = set; lastList = Date.now(); orderChanged = false;
+    for (const id of [...cache.keys()]) if (!set.has(id)) { URL.revokeObjectURL(cache.get(id).url); cache.delete(id); }
   }
 
-  function nextId() {
-    if (!queue.length) queue = shuffle(ids.slice());
-    return queue.shift();
+  function pick(dir) {
+    if (!seq.length) return null;
+    if (dir > 0 && pending.length) { onPending = true; return pending.shift(); }
+    if (dir < 0 && onPending) { onPending = false; if (pos >= 0) return seq[pos]; }
+    onPending = false;
+    pos += dir;
+    if (pos >= seq.length) { pos = 0; if (cfg.order === 'random') seq = shuffle(seq); }
+    if (pos < 0) pos = seq.length - 1;
+    localStorage.setItem(SAVE_KEY, seq[pos]);
+    return seq[pos];
   }
 
   async function getImage(id) {
-    if (cache.has(id)) { const u = cache.get(id); cache.delete(id); cache.set(id, u); return u; }
-    const { mime, data } = await api({ mode: 'image', id });
+    if (cache.has(id)) { const v = cache.get(id); cache.delete(id); cache.set(id, v); return v; }
+    const { mime, data, time, place } = await api({ mode: 'image', id });
     const bin = atob(data), buf = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
-    const url = URL.createObjectURL(new Blob([buf], { type: mime }));
-    cache.set(id, url);
-    while (cache.size > CACHE_MAX) { const [k, u] = cache.entries().next().value; URL.revokeObjectURL(u); cache.delete(k); }
-    return url;
+    const item = { id, url: URL.createObjectURL(new Blob([buf], { type: mime })), time, place };
+    cache.set(id, item);
+    while (cache.size > CACHE_MAX) { const [k, v] = cache.entries().next().value; URL.revokeObjectURL(v.url); cache.delete(k); }
+    return item;
   }
 
   // ---- 表示 ----
-  async function show(url) {
+  async function show(item, fast) {
     const layer = document.createElement('div');
-    layer.className = 'layer';
+    layer.className = 'layer' + (fast ? ' fast' : '');
     const bg = new Image(), fg = new Image();
     bg.className = 'bg'; fg.className = 'fg';
-    bg.src = fg.src = url;
+    bg.src = fg.src = item.url;
     await fg.decode().catch(() => {});
     layer.append(bg, fg);
     stage.append(layer);
     requestAnimationFrame(() => requestAnimationFrame(() => layer.classList.add('show')));
+    drawInfo(item);
     const old = [...stage.children].slice(0, -1);
-    setTimeout(() => old.forEach(n => n.remove()), 2000);
+    setTimeout(() => old.forEach(n => n.remove()), fast ? 600 : 2000);
   }
 
   // ---- メインループ ----
-  let timer = null, sleeping = false, shownAny = false;
+  let timer = null, sleeping = false, shownAny = false, busy = false;
 
-  let busy = false;
-  async function tick() {
+  async function go(dir, manual) {
     if (busy) return;
     busy = true;
-    try { await step(); } finally { busy = false; }
+    try { await step(dir, manual); } finally { busy = false; }
   }
 
-  async function step() {
+  async function step(dir, manual) {
     clearTimeout(timer);
     if (!isAwake()) {
       if (!sleeping) { sleeping = true; document.body.classList.add('sleep'); msg(''); }
-      timer = setTimeout(tick, 30 * 1000);
+      // 夜も見守りのために連絡し、設定の変更も受け取る
+      if (Date.now() - lastPing > PING_INTERVAL) await api({ mode: 'ping' }).catch(() => {});
+      timer = setTimeout(() => go(1), 30 * 1000);
       return;
     }
     if (sleeping) { location.reload(); return; } // 朝はページを読み直して最新状態から開始
 
     try {
-      if (!ids.length || Date.now() - lastList > LIST_REFRESH) await refreshList();
-      if (!ids.length) { msg('写真がまだありません。ドライブのフォルダに写真を入れてください。'); }
+      if (!seq.length || Date.now() - lastList > LIST_REFRESH) await refreshList();
+      if (!seq.length) { msg('写真がまだありません。ドライブのフォルダに写真を入れてください。'); }
       else {
-        await show(await getImage(nextId()));
+        await show(await getImage(pick(dir)), manual);
         shownAny = true; msg('');
       }
       statusEl.style.display = 'none';
@@ -162,23 +248,34 @@
       console.warn(e);
       statusEl.style.display = 'block';
       if (cache.size) {            // 通信できない間は手元にある写真で続ける
-        const keys = [...cache.keys()];
-        await show(cache.get(keys[Math.floor(Math.random() * keys.length)]));
+        const vals = [...cache.values()];
+        await show(vals[Math.floor(Math.random() * vals.length)], manual);
       } else if (!shownAny) {
         msg('写真を読み込めません。WiFiを確認してください。自動で再試行します。');
       }
-      timer = setTimeout(tick, Math.min(INTERVAL, 60 * 1000));
+      timer = setTimeout(() => go(1), Math.min(cfg.interval * 1000, 60 * 1000));
       return;
     }
-    timer = setTimeout(tick, INTERVAL);
+    // 手で動かしたときは、その写真を長めに表示（2倍）してから自動送りに戻る
+    timer = setTimeout(() => go(1), manual ? cfg.interval * 2000 : cfg.interval * 1000);
   }
 
-  // 画面タップで次の写真へ
-  document.addEventListener('click', () => { if (!sleeping) tick(); });
-  // バックグラウンドから戻ったとき
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+  // ---- 操作：スワイプ / タップ ----
+  // 左へスワイプ・画面の右側をタップ → 次の写真
+  // 右へスワイプ・画面の左側をタップ → 前の写真
+  let sx = 0, sy = 0, down = false;
+  document.addEventListener('pointerdown', e => { down = true; sx = e.clientX; sy = e.clientY; });
+  document.addEventListener('pointerup', e => {
+    if (!down || sleeping) return;
+    down = false;
+    const dx = e.clientX - sx, dy = e.clientY - sy;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) go(dx < 0 ? 1 : -1, true);
+    else if (Math.abs(dx) < 15 && Math.abs(dy) < 15) go(e.clientX < innerWidth / 3 ? -1 : 1, true);
+  });
+  document.addEventListener('pointercancel', () => { down = false; });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) go(1); });
 
-  tick();
+  go(1);
 })();
 </script>
 </body>
